@@ -24,6 +24,8 @@
   display: flex;
   justify-content: center;
   align-items: center;
+  width: 100%;
+  height: 100%;
 }
 .loading-spinner {
   animation: spin-animation 0.8s infinite linear;

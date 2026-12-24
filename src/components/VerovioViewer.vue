@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ref, shallowRef, onMounted } from 'vue'
+import { ref, shallowRef, onMounted, onBeforeUnmount } from 'vue'
 import { VerovioToolkit } from 'verovio/esm'
 import createVerovioModule from 'verovio/wasm'
 import type { VerovioOptions, VerovioModule } from 'verovio'
 const angle = ref(0)
 const canvasRef = ref<HTMLCanvasElement | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
+let rafId = 0
 const draw = () => {
   const canvas = canvasRef.value as HTMLCanvasElement
   if (!canvas) return
@@ -22,14 +23,12 @@ const draw = () => {
   ctx.fillRect(-squareSize / 2, -squareSize / 2, squareSize, squareSize)
   ctx.restore()
   angle.value = (angle.value + 2) % 360
-  requestAnimationFrame(draw)
+  rafId = requestAnimationFrame(draw)
 }
-defineProps({})
-const page = ref(1)
 const total = ref(0)
 const renderResultList = ref<string[]>([])
-// console.log(VerovioToolkit)
-// console.log(createVerovioModule)
+const mainSvg = ref('')
+
 const verovioWorkerOptions: VerovioOptions = {
   footer: 'none',
   scale: 5
@@ -41,23 +40,21 @@ const init = async () => {
   verovioModule.value = await createVerovioModule()
   verovioToolkit.value = new VerovioToolkit(verovioModule.value)
   verovioToolkit.value.setOptions(verovioWorkerOptions)
-  console.log(verovioToolkit)
 }
 const renderMusicXML = (xml: string) => {
   const toolkit = verovioToolkit.value as VerovioToolkit
   toolkit.loadData(xml)
   total.value = toolkit.getPageCount()
-  Array.from({ length: total.value }, (_, i) => i + 1).forEach((page) => {
-    const svg = toolkit.renderToSVG(page)
+  renderResultList.value = []
+  Array.from({ length: total.value }, (_, i) => i + 1).forEach((pageNum) => {
+    const svg = toolkit.renderToSVG(pageNum)
     renderResultList.value.push(svg)
-    if (page === 1) {
-      const container = document.getElementById('verovio-container') as HTMLElement
-      container.innerHTML = svg
+    if (pageNum === 1) {
+      mainSvg.value = svg
     }
   })
 }
 const handleFileChange = (e: Event) => {
-  console.log(e)
   const target = e.target as HTMLInputElement
   const files = target.files
   if (!files || !files.length) {
@@ -66,26 +63,25 @@ const handleFileChange = (e: Event) => {
   }
   const file = files[0]
   const reader = new FileReader()
-  reader.onload = (e) => {
-    const musicXmlString = e.target ? e.target.result : ''
-    // console.log('MusicXML content as string:')
-    // console.log(musicXmlString)
+  reader.onload = (ev) => {
+    const musicXmlString = ev.target ? ev.target.result : ''
     renderMusicXML(musicXmlString as string)
   }
+  reader.onerror = () => {
+    console.error('[VerovioViewer] FileReader error:', reader.error)
+  }
   reader.readAsText(file)
-  return false
 }
-const handlePageChange = (page: number) => {
+const handlePageChange = (targetPage: number) => {
   const toolkit = verovioToolkit.value as VerovioToolkit
-  const svg = toolkit.renderToSVG(page, true)
-  requestAnimationFrame(() => {
-    const container = document.getElementById('verovio-container') as HTMLElement
-    container.innerHTML = svg
-  })
+  mainSvg.value = toolkit.renderToSVG(targetPage, true)
 }
 onMounted(() => {
   draw()
   init()
+})
+onBeforeUnmount(() => {
+  cancelAnimationFrame(rafId)
 })
 </script>
 
@@ -98,7 +94,7 @@ onMounted(() => {
     <div class="performance">
       <canvas width="60" height="60" ref="canvasRef" id="canvas"></canvas>
     </div>
-    <div id="verovio-container"></div>
+    <div id="verovio-container" v-html="mainSvg"></div>
     <div id="verovio-list-container">
       <span
         @click="handlePageChange(index + 1)"
@@ -113,9 +109,6 @@ onMounted(() => {
 <style scoped>
 
 #verovio-container {
-  /* display: flex;
-  justify-content: center;
-  align-items: center; */
   width: 100%;
   height: 100%;
 }

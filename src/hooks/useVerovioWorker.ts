@@ -1,36 +1,40 @@
-import { ref, type Ref } from 'vue'
-import { omit, generateSegmentedID } from '@/utils/utils'
 import type { toolkit } from 'verovio'
+import type { MessageArgs, ResponseArgs } from '@/lib/verovioProtocol'
 
-export class Deferred {
-  func: keyof toolkit | '' = ''
-  promise: Promise<any> | null = null
-  reject: (reason?: any) => void = () => {}
-  resolve: (value?: any) => void = () => {}
-  constructor (func: keyof toolkit) {
-    this.func = func
-    this.promise = new Promise((resolve, reject) => {
-      this.reject = reject
-      this.resolve = resolve
+type ListenerType = 'ready' | 'destroy'
+type WorkerListener = (data: unknown, func: string, key: string) => void
+
+export class Deferred<T = unknown> {
+  readonly promise: Promise<T>
+  readonly resolve: (value: T | PromiseLike<T>) => void
+  readonly reject: (reason?: unknown) => void
+  constructor() {
+    // executor runs synchronously
+    let resolve!: (value: T | PromiseLike<T>) => void
+    let reject!: (reason?: unknown) => void
+    this.promise = new Promise<T>((res, rej) => {
+      resolve = res
+      reject = rej
     })
+    this.resolve = resolve
+    this.reject = reject
   }
 }
-type MessageArgs<T extends keyof toolkit> = {
-    func: T
-    data: Parameters<toolkit[T]>
-    key?: string,
-    deferred?: Deferred,
-    callback?: (data: any) => void
+
+type PendingMessage = {
+  key: string
+  deferred: Deferred
 }
 
 export class VerovioWorker {
-  worker: Worker = new Worker(new URL('@/components/verovioWorker.ts', import.meta.url), { type: 'module' })
-  msgList: MessageArgs<keyof toolkit>[] = []
-  listeners = new Map<string, Function[]>()
+  worker: Worker = new Worker(new URL('@/lib/verovioWorker.ts', import.meta.url), { type: 'module' })
+  pending = new Map<string, PendingMessage>()
+  listeners = new Map<ListenerType, WorkerListener[]>()
   abortController: AbortController
-  
+  destroyed = false
+  private keySeq = 0
+
   constructor() {
-    console.log(this.worker)
     this.abortController = new AbortController()
     this.init()
   }
@@ -40,65 +44,71 @@ export class VerovioWorker {
     this.worker.addEventListener('message', this.handleMessage, { signal })
     this.worker.addEventListener('error', this.handleError, { signal })
   }
-  handleMessage = (e: MessageEvent) => {
-    // console.log(e)
-    const { data, func, key } = e.data
-    const callbacks = this.listeners.get(func)
+
+  handleMessage = (e: MessageEvent<ResponseArgs>) => {
+    const { data, func, key, error } = e.data
+    const callbacks = this.listeners.get(func as ListenerType)
     if (callbacks) {
       callbacks.forEach((callback) => {
-        callback(data, func, key)
+        callback(data, func, key ?? '')
       })
     }
-    const msgItemIdx = this.msgList.findIndex((item) => item.key === key)
-    if (msgItemIdx > -1) {
-      const deferred = this.msgList[msgItemIdx].deferred
-      if (deferred) {
-        deferred.resolve(data)
-      }
-      this.msgList.splice(msgItemIdx, 1)
+    if (key === undefined) return
+    const item = this.pending.get(key)
+    if (!item) return
+    this.pending.delete(key)
+    if (error) {
+      item.deferred.reject(new Error(error))
+    } else {
+      item.deferred.resolve(data)
     }
   }
 
   handleError = (error: ErrorEvent) => {
     console.error(error)
+    this.rejectPending(new Error(error.message || 'verovio worker error'))
   }
 
-  addListener(func: string, callback: (data: any, func: string, key: string) => void) {
+  rejectPending(reason: Error) {
+    this.pending.forEach((item) => item.deferred.reject(reason))
+    this.pending.clear()
+  }
+
+  addListener(func: ListenerType, callback: WorkerListener) {
     this.listeners.has(func) || this.listeners.set(func, [])
     this.listeners.get(func)!.push(callback)
   }
 
-  removeListener(func: string, callback: (data: any, func: string, key: string) => void) {
+  removeListener(func: ListenerType, callback: WorkerListener) {
     const callbacks = this.listeners.get(func)
-    if (callbacks) {
-      const index = callbacks.reduce((i, listener, index) => {
-        return listener === callback ? index : i
-      }, -1)
-      if (index > -1) {
-        callbacks.splice(index, 1)
-        this.listeners.set(func, callbacks)
-      }
+    if (!callbacks) return
+    const index = callbacks.findIndex((listener) => listener === callback)
+    if (index > -1) {
+      callbacks.splice(index, 1)
     }
   }
+
   postMessage<T extends keyof toolkit>(data: MessageArgs<T>): Promise<Awaited<ReturnType<toolkit[T]>>> {
-    const deferred = new Deferred(data.func)
-    if (!data.key) {
-      data.key = generateSegmentedID(3, 6)
+    const deferred = new Deferred()
+    if (this.destroyed) {
+      deferred.reject(new Error('verovio worker destroyed'))
+      return deferred.promise as Promise<Awaited<ReturnType<toolkit[T]>>>
     }
-    this.worker.postMessage(omit(data, ['deferred']))
-    this.msgList.push(Object.assign(data, { deferred }))
-    return deferred.promise
+    const key = String(++this.keySeq)
+    this.pending.set(key, { key, deferred })
+    this.worker.postMessage({ func: data.func, data: data.data, key })
+    // the one type boundary: worker data is unknown across the wire
+    return deferred.promise as Promise<Awaited<ReturnType<toolkit[T]>>>
   }
+
   destroy() {
-    console.log('destroy')
-    this.postMessage({ func: 'destroy', data: [] })
+    if (this.destroyed) return
+    this.destroyed = true
+    // reject pending calls so callers don't hang
+    this.rejectPending(new Error('verovio worker destroyed'))
     this.abortController.abort()
-    this.worker.removeEventListener('message', this.handleMessage)
-    this.worker.removeEventListener('error', this.handleError)
     this.worker.terminate()
-    this.msgList = []
-    this.listeners = new Map()
-    this.worker = {} as Worker
+    this.listeners.clear()
   }
 }
 

@@ -31,4 +31,3 @@ export const usePerformanceChecker = ({
   return { draw, stop }
 }
 
-// export default usePerformanceChecker
